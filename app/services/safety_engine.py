@@ -6,7 +6,7 @@ import datetime
 # DISTANCE FUNCTION
 # ------------------------------
 def haversine(lat1, lon1, lat2, lon2):
-    R = 6371
+    R = 6371  # km
 
     dlat = math.radians(lat2 - lat1)
     dlon = math.radians(lon2 - lon1)
@@ -21,53 +21,72 @@ def haversine(lat1, lon1, lat2, lon2):
     c = 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
 
     return R * c
- 
-CRIME_WEIGHTS = {
-    "THEFT": 2.5,
-    "GAMBLING": 1,
-    "RASH DRIVING": 3.5,
-    "ASSAULT": 6,
-    "KIDNAPPING": 8,
-    "MURDER": 10
-}
+
 
 # ------------------------------
-# NIGHT FACTOR
+# MODERATE CRIME WEIGHTS
+# ------------------------------
+# Keep these controlled so one user report does not spike risk too much.
+CRIME_WEIGHTS = {
+    "THEFT": 8,
+    "GAMBLING": 5,
+    "RASH DRIVING": 7,
+    "ACCIDENT": 6,
+    "ASSAULT": 15,
+    "KIDNAPPING": 18,
+    "MURDER": 25,
+}
+
+
+# ------------------------------
+# TIME FACTOR
 # ------------------------------
 def get_time_weight(time_str):
     try:
         hour = int(time_str.split(":")[0])
 
-        if 22 <= hour or hour <= 5:
-            return 1.8
+        if hour >= 22 or hour <= 5:
+            return 1.15
 
-        elif 19 <= hour < 22:
-            return 1.3
+        if 19 <= hour < 22:
+            return 1.08
 
         return 1.0
 
-    except:
+    except Exception:
         return 1.0
+
+
+# ------------------------------
+# DISTANCE DECAY
+# ------------------------------
+def get_distance_factor(distance_km, radius_km=1.5):
+    """
+    Nearby crimes affect risk more.
+    Far crimes affect risk less.
+    """
+    if distance_km <= 0:
+        return 1.0
+
+    factor = 1 - (distance_km / radius_km)
+
+    # minimum contribution is 20%, maximum is 100%
+    return max(0.2, min(factor, 1.0))
+
 
 # ------------------------------
 # MAIN RISK ENGINE
 # ------------------------------
 def calculate_risk(lat, lon, incidents):
-
-    nearby_incidents = []
+    radius_km = 1.5
+    raw_score = 0
+    nearby_count = 0
+    severe_count = 0
 
     current_hour = datetime.datetime.now().hour
+    is_night = current_hour >= 21 or current_hour <= 5
 
-    is_night = (
-        current_hour >= 21
-        or current_hour <= 5
-    )
-
-    # -----------------------------------
-    # FIND NEARBY INCIDENTS
-    # -----------------------------------
     for incident in incidents:
-
         incident_lat = incident.get("latitude")
         incident_lon = incident.get("longitude")
 
@@ -78,134 +97,71 @@ def calculate_risk(lat, lon, incidents):
             lat,
             lon,
             incident_lat,
-            incident_lon
+            incident_lon,
         )
 
-        # MUCH smaller radius
-        if distance > 0.6:
+        if distance > radius_km:
             continue
 
-        nearby_incidents.append(
-            (incident, distance)
-        )
+        nearby_count += 1
 
-    # Safe area
-    if len(nearby_incidents) == 0:
-        return 5
+        crime_type = incident.get("type", "UNKNOWN").upper()
 
-    weighted_scores = []
+        base_weight = CRIME_WEIGHTS.get(crime_type, 5)
 
-    severe_count = 0
+        distance_factor = get_distance_factor(distance, radius_km)
 
-    # -----------------------------------
-    # SCORE INCIDENTS
-    # -----------------------------------
-    for incident, distance in nearby_incidents:
+        time_factor = get_time_weight(incident.get("time", "12:00"))
 
-        crime_type = incident.get(
-            "type",
-            "UNKNOWN"
-        ).upper()
+        contribution = base_weight * distance_factor * time_factor
 
-        base_weight = CRIME_WEIGHTS.get(
-            crime_type,
-            1
-        )
+        raw_score += contribution
 
-        # VERY strong close weighting
-        distance_factor = (
-            1 - (distance / 0.6)
-        )
-
-        contribution = (
-            base_weight
-            * (1 + distance_factor)
-        )
-
-        weighted_scores.append(
-            contribution
-        )
-
-        if crime_type in [
-            "ASSAULT",
-            "MURDER"
-        ]:
+        if crime_type in ["ASSAULT", "KIDNAPPING", "MURDER"]:
             severe_count += 1
 
-    # -----------------------------------
-    # TRUE LOCAL AVERAGE
-    # -----------------------------------
-    average_risk = (
-        sum(weighted_scores)
-        / len(weighted_scores)
-    )
+    if nearby_count == 0:
+        return 15
 
-    # -----------------------------------
-    # BASE SCALE
-    # -----------------------------------
-    risk_score = average_risk * 7
+    # Smooth scaling prevents sudden spikes
+    risk_score = math.sqrt(raw_score) * 10
 
-    # -----------------------------------
-    # LOCAL DENSITY BOOST
-    # -----------------------------------
-    density_bonus = min(
-        len(nearby_incidents) * 0.8,
-        18
-    )
-
+    # Small density bonus, capped
+    density_bonus = min(nearby_count * 1.2, 15)
     risk_score += density_bonus
 
-    # -----------------------------------
-    # SEVERE CRIME BOOST
-    # -----------------------------------
-    risk_score += severe_count * 3
+    # Severe crimes affect risk, but not explosively
+    severe_bonus = min(severe_count * 4, 16)
+    risk_score += severe_bonus
 
-    # -----------------------------------
-    # NIGHTTIME BOOST
-    # -----------------------------------
+    # Night factor should be mild
     if is_night:
-        risk_score *= 1.12
+        risk_score *= 1.08
 
-    # -----------------------------------
-    # FINAL CLAMP
-    # -----------------------------------
-    return round(
-        max(min(risk_score, 100), 1),
-        2
-    )
-   
-     
+    # Final clamp
+    risk_score = max(1, min(risk_score, 100))
+
+    return round(risk_score, 2)
+
 
 # ------------------------------
 # RISK LEVELS
 # ------------------------------
 def get_risk_level(score):
-
-    if score <= 20:
+    if score <= 30:
         return (
             "Safe 🟢",
-            "Area is generally safe with low recent crime activity."
-        )
-
-    elif score <= 40:
-        return (
-            "Low Risk 🟡",
-            "Some incidents reported nearby. Stay aware."
+            "Area looks generally safe based on nearby incident data.",
         )
 
     elif score <= 60:
         return (
-            "Moderate 🟠",
-            "Moderate crime activity detected nearby."
+            "Moderate 🟡",
+            "Some incidents are present nearby. Stay alert and avoid isolated areas.",
         )
 
-    elif score <= 80:
+    else:
         return (
             "High Risk 🔴",
-            "Frequent or serious crimes reported nearby."
+            "Multiple or serious incidents are nearby. Prefer a safer route if possible.",
         )
-
-    return (
-        "Dangerous 🚨",
-        "High danger zone. Avoid travelling alone."
-    )
