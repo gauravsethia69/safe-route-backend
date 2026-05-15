@@ -1,5 +1,5 @@
 import os
-
+from app.routes import geocode
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from dotenv import load_dotenv
@@ -7,7 +7,11 @@ from dotenv import load_dotenv
 from app.routes import incident
 from app.routes import safe_route
 
-load_dotenv()
+from dotenv import load_dotenv
+from pathlib import Path
+
+env_path = Path(__file__).resolve().parent.parent / ".env"
+load_dotenv(dotenv_path=env_path)
 
 app = FastAPI(title="SafeRoute Backend")
 
@@ -27,7 +31,7 @@ app.add_middleware(
 
 app.include_router(incident.router)
 app.include_router(safe_route.router)
-
+app.include_router(geocode.router)
 
 @app.get("/")
 def root():
